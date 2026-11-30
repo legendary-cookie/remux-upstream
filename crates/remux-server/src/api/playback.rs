@@ -209,6 +209,31 @@ fn playback_original_language(
     item_language.or(selected_source_language)
 }
 
+async fn record_channel_playback_sources(
+    db: &sqlx::SqlitePool,
+    id: Uuid,
+    sources: &[api::MediaSourceInfo],
+) {
+    let attempt = match sources.first() {
+        None => db::ChannelPlayAttempt::Failed(db::ChannelPlayFailure::NoStreams),
+        Some(source) => {
+            let video = source
+                .media_streams
+                .iter()
+                .find(|s| s.type_ == api::MediaStreamType::Video);
+            db::ChannelPlayAttempt::Played {
+                width: video.and_then(|s| s.width),
+                height: video.and_then(|s| s.height),
+                video_codec: video.and_then(|s| {
+                    s.codec
+                        .as_deref()
+                }),
+            }
+        }
+    };
+    db::ChannelPlayResult::record(db, id, attempt).await;
+}
+
 async fn items_playbackinfo_inner(
     state: AppState,
     session: auth::AuthSession,
@@ -341,6 +366,11 @@ async fn items_playbackinfo_inner(
         }
         _ => None,
     };
+    // Only Live TV channels keep a play result; skipping the upsert for every
+    // other kind keeps PlaybackInfo free of a SQLite write lock.
+    let is_tv_channel = std::iter::once(&media)
+        .chain(&title)
+        .any(|m| m.kind == db::MediaKind::TvChannel);
     for checked in std::iter::once(&media).chain(&title) {
         if checked
             .is_hidden_by_policy(
@@ -1161,6 +1191,17 @@ async fn items_playbackinfo_inner(
         }
     }
 
+    if is_tv_channel {
+        record_channel_playback_sources(
+            &state
+                .ctx
+                .db,
+            id,
+            &media_sources,
+        )
+        .await;
+    }
+
     let _error_code = if media_sources.is_empty() {
         media_sources.push(api::MediaSourceInfo {
             id,
@@ -1498,6 +1539,14 @@ async fn videos_stream_inner(
                 media_source = ?q.media_source_id,
                 "stream lookup failed; serving no-streams placeholder: {e:#}"
             );
+            db::ChannelPlayResult::record(
+                &state
+                    .ctx
+                    .db,
+                id,
+                db::ChannelPlayAttempt::Failed(db::ChannelPlayFailure::LookupFailed),
+            )
+            .await;
             return Ok(no_streams_response().into_response());
         }
     };
@@ -1525,6 +1574,14 @@ async fn videos_stream_inner(
             media = %media.id,
             "resolved media has no stream_info; serving no-streams placeholder"
         );
+        db::ChannelPlayResult::record(
+            &state
+                .ctx
+                .db,
+            id,
+            db::ChannelPlayAttempt::Failed(db::ChannelPlayFailure::NoStreamInfo),
+        )
+        .await;
         return Ok(no_streams_response().into_response());
     };
     let descriptor = si.descriptor;
@@ -2156,6 +2213,323 @@ mod tests {
         insert_test_source, insert_test_source_of_kind,
         insert_test_source_with_external_subtitle, new_test_server,
     };
+
+    #[tokio::test]
+    async fn channel_play_results_follow_playbackinfo_attempts() {
+        use crate::db;
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = auth_header_with_token(&token);
+        let mut channel = db::Media {
+            title: "Unresolved channel".into(),
+            kind: db::MediaKind::TvChannel,
+            ..Default::default()
+        };
+        channel
+            .save(db)
+            .await
+            .unwrap();
+        let response = server
+            .post(&format!("/items/{}/playbackinfo", channel.id))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&json!({}))
+            .await;
+        response.assert_status_ok();
+        assert_eq!(
+            response.json::<serde_json::Value>()["MediaSources"][0]["Name"],
+            "No streams found"
+        );
+        let failed = db::Media::get_by_id(db, &channel.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .play_result
+            .unwrap();
+        assert!(!failed.ok);
+        assert_eq!(
+            failed
+                .reason
+                .as_deref(),
+            Some("no streams")
+        );
+        assert_eq!((failed.ok_count, failed.fail_count), (0, 1));
+        assert_eq!(failed.height, None); // never the placeholder's 360p
+
+        let fixture =
+            insert_test_source_of_kind(&guard.0, db::MediaKind::TvChannel).await;
+        channel.stream_info = fixture.stream_info;
+        channel.probe_data = fixture.probe_data;
+        channel
+            .save(db)
+            .await
+            .unwrap();
+        let response = server
+            .post(&format!("/items/{}/playbackinfo", channel.id))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .json(&json!({}))
+            .await;
+        response.assert_status_ok();
+        let played = db::Media::get_by_id(db, &channel.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .play_result
+            .unwrap();
+        assert!(played.ok);
+        assert_eq!((played.ok_count, played.fail_count), (1, 1));
+        assert_eq!((played.width, played.height), (Some(1920), Some(1080)));
+        assert_eq!(
+            played
+                .video_codec
+                .as_deref(),
+            Some("h264")
+        );
+        assert_eq!(played.reason, None);
+        assert!(played.checked_at >= failed.checked_at);
+    }
+
+    #[tokio::test]
+    async fn channel_play_results_ignore_other_kinds_and_storage_errors() {
+        use crate::db;
+        let db = db::connect("sqlite::memory:", 100)
+            .await
+            .unwrap();
+        db::migrate(&db)
+            .await
+            .unwrap();
+        for kind in [
+            db::MediaKind::Movie,
+            db::MediaKind::TvProgram,
+            db::MediaKind::Stream,
+        ] {
+            let mut media = db::Media {
+                external_ids: db::ExternalIds {
+                    custom_stremio_id: Some(format!("non-channel-{kind}")),
+                    ..Default::default()
+                },
+                kind,
+                ..Default::default()
+            };
+            media
+                .save(&db)
+                .await
+                .unwrap();
+            super::record_channel_playback_sources(&db, media.id, &[]).await;
+            super::record_channel_playback_sources(
+                &db,
+                media.id,
+                &[Default::default()],
+            )
+            .await;
+        }
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM channel_play_results")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        // Missing storage must be swallowed, too.
+        let empty = db::connect("sqlite::memory:", 100)
+            .await
+            .unwrap();
+        super::record_channel_playback_sources(&empty, uuid::Uuid::new_v4(), &[]).await;
+    }
+
+    #[tokio::test]
+    async fn channel_play_results_record_final_sources_without_network_services() {
+        use crate::{api, db};
+        let db = db::connect("sqlite::memory:", 100)
+            .await
+            .unwrap();
+        db::migrate(&db)
+            .await
+            .unwrap();
+        let mut channel = db::Media {
+            kind: db::MediaKind::TvChannel,
+            ..Default::default()
+        };
+        channel
+            .save(&db)
+            .await
+            .unwrap();
+        super::record_channel_playback_sources(&db, channel.id, &[]).await;
+        let failed = db::Media::get_by_id(&db, &channel.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .play_result
+            .unwrap();
+        assert!(!failed.ok);
+        assert_eq!(
+            failed
+                .reason
+                .as_deref(),
+            Some("no streams")
+        );
+        assert_eq!((failed.ok_count, failed.fail_count), (0, 1));
+        let sources = [
+            api::MediaSourceInfo {
+                media_streams: vec![
+                    api::MediaStream {
+                        type_: api::MediaStreamType::Audio,
+                        codec: Some("aac".into()),
+                        ..Default::default()
+                    },
+                    api::MediaStream {
+                        type_: api::MediaStreamType::Video,
+                        width: Some(1920),
+                        height: Some(1080),
+                        codec: Some("h264".into()),
+                        ..Default::default()
+                    },
+                    api::MediaStream {
+                        type_: api::MediaStreamType::Video,
+                        height: Some(720),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            api::MediaSourceInfo {
+                media_streams: vec![api::MediaStream {
+                    type_: api::MediaStreamType::Video,
+                    height: Some(2160),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
+        super::record_channel_playback_sources(&db, channel.id, &sources).await;
+        let played = db::Media::get_by_id(&db, &channel.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .play_result
+            .unwrap();
+        assert!(played.ok);
+        assert_eq!((played.width, played.height), (Some(1920), Some(1080)));
+        assert_eq!(
+            played
+                .video_codec
+                .as_deref(),
+            Some("h264")
+        );
+        assert_eq!(played.reason, None);
+        assert_eq!((played.ok_count, played.fail_count), (1, 1));
+        super::record_channel_playback_sources(&db, channel.id, &[Default::default()])
+            .await;
+        let unknown = db::Media::get_by_id(&db, &channel.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .play_result
+            .unwrap();
+        assert!(unknown.ok);
+        assert_eq!(
+            (unknown.width, unknown.height, unknown.video_codec),
+            (None, None, None)
+        );
+        assert_eq!((unknown.ok_count, unknown.fail_count), (2, 1));
+        super::record_channel_playback_sources(&db, channel.id, &[]).await;
+        let failed = db::Media::get_by_id(&db, &channel.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .play_result
+            .unwrap();
+        assert!(!failed.ok);
+        assert_eq!(
+            (failed.width, failed.height, failed.video_codec),
+            (None, None, None)
+        );
+        assert_eq!((failed.ok_count, failed.fail_count), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn channel_play_results_stream_fallthroughs() {
+        use crate::db;
+        let (server, guard, token) = authenticated_server().await;
+        let mut channel = db::Media {
+            title: "No stream".into(),
+            kind: db::MediaKind::TvChannel,
+            ..Default::default()
+        };
+        channel
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+        let response = server
+            .get(&format!("/videos/{}/stream", channel.id))
+            .add_query_params([("ApiKey", &token)])
+            .await;
+        response.assert_status_ok();
+        let result = db::Media::get_by_id(
+            &guard
+                .0
+                .db,
+            &channel.id,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .play_result
+        .unwrap();
+        assert_eq!(
+            result
+                .reason
+                .as_deref(),
+            Some("lookup failed")
+        );
+        assert_eq!(result.fail_count, 1);
+
+        // A selected child without stream_info resolves successfully but
+        // reaches the second no-streams branch.
+        let mut source = db::Media {
+            kind: db::MediaKind::Stream,
+            parent_id: Some(channel.id),
+            ..Default::default()
+        };
+        source
+            .save(
+                &guard
+                    .0
+                    .db,
+            )
+            .await
+            .unwrap();
+        let response = server
+            .get(&format!(
+                "/videos/{}/stream?MediaSourceId={}",
+                channel.id, source.id
+            ))
+            .add_query_params([("ApiKey", &token)])
+            .await;
+        response.assert_status_ok();
+        let result = db::Media::get_by_id(
+            &guard
+                .0
+                .db,
+            &channel.id,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .play_result
+        .unwrap();
+        assert_eq!(
+            result
+                .reason
+                .as_deref(),
+            Some("no stream info")
+        );
+        assert_eq!(result.fail_count, 2);
+    }
 
     #[tokio::test]
     async fn bitrate_test_returns_exactly_the_requested_size() {

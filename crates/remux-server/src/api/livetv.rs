@@ -1249,6 +1249,155 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn channel_list_conversion_loads_results_without_network_services() {
+        let db = db::connect("sqlite::memory:", 100)
+            .await
+            .unwrap();
+        db::migrate(&db)
+            .await
+            .unwrap();
+        let played = insert_channel(&db, "Played", 1).await;
+        insert_channel(&db, "Untried", 2).await;
+        db::ChannelPlayResult::record(
+            &db,
+            played.id,
+            db::ChannelPlayAttempt::Played {
+                width: None,
+                height: Some(720),
+                video_codec: None,
+            },
+        )
+        .await;
+        let rows = db::Media::get_by_filter(
+            &db,
+            &db::MediaFilter {
+                kind: Some(vec![db::MediaKind::TvChannel]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .records;
+        let items: Vec<_> = rows
+            .into_iter()
+            .map(|m| crate::api::db_media_to_item(m, false, &db::Translations::none()))
+            .collect();
+        let played = items
+            .iter()
+            .find(|i| {
+                i.name
+                    .as_deref()
+                    == Some("Played")
+            })
+            .unwrap();
+        let untried = items
+            .iter()
+            .find(|i| {
+                i.name
+                    .as_deref()
+                    == Some("Untried")
+            })
+            .unwrap();
+        let played = serde_json::to_value(played).unwrap();
+        let untried = serde_json::to_value(untried).unwrap();
+        assert_eq!(played["Remux"]["PlayResult"]["Ok"], true);
+        assert_eq!(played["Remux"]["PlayResult"]["Height"], 720);
+        assert_eq!(played["Overview"], "✅ Played 720p · just now");
+        assert!(
+            untried["Remux"]
+                .get("PlayResult")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_list_and_single_item_include_play_results() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let mut first = insert_channel(db, "Played", 1).await;
+        first.description = db::NonEmptyString::try_new("Original overview").ok();
+        first
+            .save(db)
+            .await
+            .unwrap();
+        insert_channel(db, "Untried", 2).await;
+        db::ChannelPlayResult::record(
+            db,
+            first.id,
+            db::ChannelPlayAttempt::Played {
+                width: Some(1920),
+                height: Some(1080),
+                video_codec: Some("h264"),
+            },
+        )
+        .await;
+        let auth = auth_header_with_token(&token);
+        let list = server
+            .get("/livetv/channels")
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await;
+        list.assert_status_ok();
+        let body: serde_json::Value = list.json();
+        let items = body["Items"]
+            .as_array()
+            .unwrap();
+        let result = &items[0]["Remux"]["PlayResult"];
+        assert_eq!(result["Ok"], true);
+        assert_eq!(result["Height"], 1080);
+        assert_eq!(result["VideoCodec"], "h264");
+        assert_eq!(result["OkCount"], 1);
+        assert_eq!(result["FailCount"], 0);
+        assert!(
+            result["CheckedAt"]
+                .as_str()
+                .is_some()
+        );
+        assert!(
+            items[1]["Remux"]
+                .get("PlayResult")
+                .is_none()
+        );
+        assert_eq!(
+            items[0]["Overview"],
+            "✅ Played 1080p · just now\nOriginal overview"
+        );
+        for path in [
+            format!("/livetv/channels/{}", first.id),
+            format!("/items/{}", first.id),
+        ] {
+            let response = server
+                .get(&path)
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .await;
+            response.assert_status_ok();
+            let item: serde_json::Value = response.json();
+            assert_eq!(&item["Remux"]["PlayResult"], result);
+            assert_eq!(item["Overview"], items[0]["Overview"]);
+        }
+        assert_eq!(
+            db::Media::get_by_id(db, &first.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .description
+                .unwrap()
+                .as_str(),
+            "Original overview"
+        );
+        db::Media::delete(db, &first.id)
+            .await
+            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM channel_play_results")
+                .fetch_one(db)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "migration must cascade channel deletion");
+    }
+
     /// Five channels in number order: the requesting user has favorited the
     /// first and third and cleared the fifth, another user favorited the second.
     #[tokio::test]

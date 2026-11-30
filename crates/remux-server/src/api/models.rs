@@ -455,10 +455,31 @@ fn db_media_to_item_inner(
                 .title
                 .clone(),
         ),
-        overview: media
-            .description
-            .clone()
-            .map(Into::into),
+        overview: if media.kind == db::MediaKind::TvChannel {
+            media
+                .play_result
+                .as_ref()
+                .map(|result| {
+                    result.overview(
+                        media
+                            .description
+                            .as_ref()
+                            .map(|s| s.as_str()),
+                        chrono::Utc::now().naive_utc(),
+                    )
+                })
+                .or_else(|| {
+                    media
+                        .description
+                        .clone()
+                        .map(Into::into)
+                })
+        } else {
+            media
+                .description
+                .clone()
+                .map(Into::into)
+        },
         play_access: Some("Full".to_string()),
         can_delete: Some(false),
         can_download: Some(false),
@@ -988,6 +1009,14 @@ fn db_media_to_item_inner(
                 }),
         ),
         remux: Some(RemuxInfo {
+            play_result: (media.kind == db::MediaKind::TvChannel)
+                .then(|| {
+                    media
+                        .play_result
+                        .as_ref()
+                        .map(db::ChannelPlayResult::to_dto)
+                })
+                .flatten(),
             watchlist: Some(
                 media
                     .user_state

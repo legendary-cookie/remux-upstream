@@ -1852,6 +1852,10 @@ pub struct Media {
     pub episodes: Option<Vec<Media>>,
     #[sqlx(skip)]
     pub user_state: Option<super::UserMediaState>,
+    /// Latest real play attempt, preloaded for channel DTOs, never saved as metadata.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub play_result: Option<super::ChannelPlayResult>,
     #[sqlx(skip)]
     pub relations: Option<Vec<(MediaRelation, Media)>>,
     /// Fields no addon returns any more, written as NULL by
@@ -3457,6 +3461,9 @@ impl Media {
         // unconditionally so the invariant holds regardless of whether the
         // caller already preloaded before calling this.
         Self::preload_parents(db, items).await;
+        if let Err(error) = super::ChannelPlayResult::preload(db, items).await {
+            warn!(%error, "failed to load channel play results");
+        }
     }
 
     /// Appends `kind = ? AND (json_extract(external_ids, '$.a') = ? OR
@@ -4265,6 +4272,11 @@ impl Media {
         .await?;
 
         if let Some(ref mut media) = row {
+            if let Err(error) =
+                super::ChannelPlayResult::preload(db, std::slice::from_mut(media)).await
+            {
+                warn!(%error, "failed to load channel play result");
+            }
             media.images = MediaImage::get_for_media(db, &media.id)
                 .await
                 .unwrap_or_default();
@@ -6622,6 +6634,9 @@ impl Media {
         }
 
         Self::preload_parents(db, &mut records).await;
+        if let Err(error) = super::ChannelPlayResult::preload(db, &mut records).await {
+            warn!(%error, "failed to load channel play results");
+        }
 
         if filter.include_user_state {
             let uid = filter

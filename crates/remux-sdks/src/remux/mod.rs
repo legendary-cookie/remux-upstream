@@ -4756,7 +4756,20 @@ pub struct CollectionImageConfig {
 }
 
 #[dto]
+pub struct ChannelPlayResultDto {
+    pub ok: bool,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub video_codec: Option<String>,
+    pub reason: Option<String>,
+    pub checked_at: DateTime<Utc>,
+    pub ok_count: i64,
+    pub fail_count: i64,
+}
+
+#[dto]
 pub struct RemuxInfo {
+    pub play_result: Option<ChannelPlayResultDto>,
     pub collection_kind: Option<RemuxCollectionKind>,
     pub collection_media_kind: Option<MediaKind>,
     pub collection_max_items: Option<i64>,
